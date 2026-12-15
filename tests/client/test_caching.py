@@ -1085,3 +1085,163 @@ async def test_notifications_evict_exactly_their_mapped_entries(
             assert await cache.read(method, params_key) is None
         else:
             assert await cache.read(method, params_key) is not None
+
+
+# --- Inbound ttlMs clamping guard (#3866) ---
+
+
+def test_inbound_ttl_guard_unwraps_types_and_respects_cacheable_targets() -> None:
+    """Unit coverage for _unwrap_type_members, _is_cacheable_target, and _maybe_clamp_inbound_ttl."""
+    from typing import Annotated, Any, ForwardRef
+
+    import mcp_types as types
+    from mcp_types.methods import CACHEABLE_METHODS
+
+    from mcp.client.session import (
+        _clamp_negative_ttl_ms,
+        _is_cacheable_target,
+        _maybe_clamp_inbound_ttl,
+        _unwrap_type_members,
+    )
+    from mcp.shared.skills import ListSkillsResult
+
+    assert _unwrap_type_members(ListSkillsResult) == (ListSkillsResult,)
+    assert _unwrap_type_members(ListSkillsResult | None) == (ListSkillsResult,)
+    assert _unwrap_type_members(Annotated[ListSkillsResult, "meta"]) == (ListSkillsResult,)
+    assert _unwrap_type_members(ListSkillsResult | types.ReadResourceResult) == (
+        ListSkillsResult,
+        types.ReadResourceResult,
+    )
+    assert _unwrap_type_members(list[int]) == (list,)
+    assert _unwrap_type_members(ForwardRef("Unknown")) == ()
+    assert _unwrap_type_members(Any) == ()
+    assert _unwrap_type_members("not_a_type") == ()
+
+    class _BadMeta(type):
+        def __subclasscheck__(cls, subclass: type) -> bool:
+            raise TypeError("broken subclasscheck")
+
+    class _BadBase(metaclass=_BadMeta):
+        pass
+
+    assert _is_cacheable_target("resources/read", CACHEABLE_METHODS, (), types.CacheableResult) is True
+    assert _is_cacheable_target("tools/list", CACHEABLE_METHODS, (), types.CacheableResult) is True
+    assert _is_cacheable_target("server/discover", CACHEABLE_METHODS, (), types.CacheableResult) is True
+    assert _is_cacheable_target("skills/list", CACHEABLE_METHODS, (ListSkillsResult,), types.CacheableResult) is True
+    assert (
+        _is_cacheable_target("tools/call", CACHEABLE_METHODS, (types.CallToolResult,), types.CacheableResult) is False
+    )
+    assert (
+        _is_cacheable_target(
+            "custom/mixed", CACHEABLE_METHODS, (ListSkillsResult, types.CallToolResult), types.CacheableResult
+        )
+        is False
+    )
+    assert _is_cacheable_target("custom/bad", CACHEABLE_METHODS, (int,), _BadBase) is False
+
+    nested: dict[str, Any] = {"nested": {"ttlMs": -5}}
+    assert _clamp_negative_ttl_ms(nested) is False
+    assert nested["nested"]["ttlMs"] == -5
+
+    nan_raw: dict[str, Any] = {"ttlMs": float("nan")}
+    assert _clamp_negative_ttl_ms(nan_raw) is False
+
+    bool_raw: dict[str, Any] = {"ttlMs": False}
+    assert _clamp_negative_ttl_ms(bool_raw) is False
+
+    non_cacheable: dict[str, Any] = {"resultType": "task", "ttlMs": -1}
+    assert _maybe_clamp_inbound_ttl("tools/call", non_cacheable, CACHEABLE_METHODS, (), types.CacheableResult) is False
+    assert non_cacheable["ttlMs"] == -1
+
+
+async def test_non_cacheable_extension_claim_preserves_and_validates_ttl_ms() -> None:
+    """#3866: tools/call extension ResultClaim must see raw ttlMs without SDK clamping."""
+    from collections.abc import Sequence
+    from typing import Annotated, Any, Literal
+
+    import mcp_types as types
+    from pydantic import Field, ValidationError
+
+    from mcp import Client
+    from mcp.client import ClaimContext, ClientExtension, ResultClaim
+    from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+    from mcp.server.extension import Extension
+    from mcp.server.mcpserver import MCPServer
+
+    class RetentionResult(types.Result):
+        result_type: Literal["task"] = "task"
+        ttl_ms: Annotated[int, Field(strict=True, ge=-9007199254740991, le=9007199254740991)] | None
+
+    async def unresolved(result: RetentionResult, ctx: ClaimContext) -> types.CallToolResult:
+        raise NotImplementedError
+
+    class RetentionClient(ClientExtension):
+        identifier = "com.example/retention"
+
+        def claims(self) -> Sequence[ResultClaim[Any]]:
+            return [ResultClaim(result_type="task", model=RetentionResult, resolve=unresolved)]
+
+    class Issuer(Extension):
+        identifier = "com.example/retention"
+
+        def __init__(self, value: int | float) -> None:
+            self.value = value
+
+        async def intercept_tool_call(
+            self, params: types.CallToolRequestParams, ctx: ServerRequestContext[Any, Any], call_next: CallNext
+        ) -> HandlerResult:
+            return {"resultType": "task", "ttlMs": self.value}
+
+    for wire_val, expect_error in [(-1, False), (-1.5, True), (-9007199254740992, True)]:
+        server = MCPServer("retention", extensions=[Issuer(wire_val)])
+
+        @server.tool()
+        def issue() -> types.CallToolResult:
+            raise NotImplementedError
+
+        with anyio.fail_after(5):
+            async with Client(server, extensions=[RetentionClient()]) as client:
+                if expect_error:
+                    with pytest.raises(ValidationError):
+                        await client.session.call_tool("issue", allow_claimed=True)
+                else:
+                    result = await client.session.call_tool("issue", allow_claimed=True)
+                    assert isinstance(result, RetentionResult)
+                    assert result.ttl_ms == wire_val
+
+
+async def test_cacheable_extension_clamps_negative_ttl_for_class_and_type_adapter() -> None:
+    """#3866: CacheableResult extensions clamp negative ttlMs across class, union-None, and TypeAdapter forms."""
+    from collections.abc import Sequence
+    from typing import Annotated, Any
+
+    from pydantic import TypeAdapter
+
+    from mcp import Client
+    from mcp.server.context import HandlerResult, ServerRequestContext
+    from mcp.server.extension import Extension, MethodBinding
+    from mcp.server.mcpserver import MCPServer
+    from mcp.shared.skills import ListSkillsParams, ListSkillsRequest, ListSkillsResult
+
+    async def _list_skills(ctx: ServerRequestContext[Any, Any], params: Any) -> HandlerResult:
+        return {"skills": [], "ttlMs": -1, "cacheScope": "private"}
+
+    class NegativeSkillsExtension(Extension):
+        identifier = "com.example/skills-neg"
+
+        def methods(self) -> Sequence[MethodBinding]:
+            return [MethodBinding(method="skills/list", params_type=ListSkillsParams, handler=_list_skills)]
+
+    server = MCPServer("skills-neg", extensions=[NegativeSkillsExtension()])
+    targets: tuple[type[ListSkillsResult] | TypeAdapter[Any], ...] = (
+        ListSkillsResult,
+        TypeAdapter(ListSkillsResult),
+        TypeAdapter(ListSkillsResult | None),
+        TypeAdapter(Annotated[ListSkillsResult, "tag"]),
+    )
+    with anyio.fail_after(5):
+        async with Client(server) as client:
+            for target in targets:
+                res = await client.session.send_request(ListSkillsRequest(params=ListSkillsParams()), target)
+                assert isinstance(res, ListSkillsResult)
+                assert res.ttl_ms == 0

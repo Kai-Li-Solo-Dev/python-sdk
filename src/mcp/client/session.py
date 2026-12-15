@@ -7,7 +7,21 @@ from dataclasses import dataclass
 from functools import cache, reduce
 from operator import or_
 from types import TracebackType, UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol, Self, TypeAlias, cast, get_args, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    TypeAlias,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+)
 
 import anyio
 import anyio.abc
@@ -72,11 +86,69 @@ _NOTIFICATION_QUEUE_SIZE: Final = 256
 logger = logging.getLogger("client")
 
 
-def _clamp_inbound_ttl(raw: dict[str, Any]) -> None:
-    """Floor a negative inbound `ttlMs` to 0 before `ge=0` validation fails the call (2026-07-28 caching SHOULD)."""
-    ttl = raw.get("ttlMs")
+def _append_concrete_type(candidate: Any, out: list[type]) -> None:
+    if isinstance(candidate, type) and candidate not in (type(None), Any):
+        out.append(candidate)
+
+
+def _collect_type_members(x: Any, out: list[type]) -> None:
+    origin = get_origin(x)
+    if origin is Annotated:
+        args = get_args(x)
+        if args:
+            _collect_type_members(args[0], out)
+    elif origin in (Union, UnionType):
+        for arg in get_args(x):
+            _collect_type_members(arg, out)
+    else:
+        _append_concrete_type(origin if isinstance(origin, type) else x, out)
+
+
+def _unwrap_type_members(annotation: Any) -> tuple[type, ...]:
+    out: list[type] = []
+    _collect_type_members(annotation, out)
+    return tuple(dict.fromkeys(out))
+
+
+def _is_cacheable_target(
+    method: str,
+    cacheable_methods: frozenset[str],
+    target_types: tuple[Any, ...],
+    cacheable_base: type,
+) -> bool:
+    if method in cacheable_methods:
+        return True
+    if not target_types:
+        return False
+    try:
+        return all(isinstance(t, type) and issubclass(t, cacheable_base) for t in target_types)
+    except TypeError:
+        return False
+
+
+def _clamp_negative_ttl_ms(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        raise TypeError("raw must be a dict")
+    raw_dict = cast("dict[str, Any]", raw)
+    ttl: Any = raw_dict.get("ttlMs")
     if isinstance(ttl, int | float) and not isinstance(ttl, bool) and ttl < 0:
-        raw["ttlMs"] = 0
+        raw_dict["ttlMs"] = 0
+        return True
+    return False
+
+
+def _maybe_clamp_inbound_ttl(
+    method: str,
+    raw: Any,
+    cacheable_methods: frozenset[str],
+    target_types: tuple[Any, ...],
+    cacheable_base: type,
+) -> bool:
+    if not isinstance(raw, dict):
+        raise TypeError("raw must be a dict")
+    if not _is_cacheable_target(method, cacheable_methods, target_types, cacheable_base):
+        return False
+    return _clamp_negative_ttl_ms(raw)
 
 
 @cache
@@ -608,7 +680,14 @@ class ClientSession:
             if metadata.on_resumption_token_update is not None:
                 opts["on_resumption_token"] = metadata.on_resumption_token_update
         raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
-        _clamp_inbound_ttl(raw)
+        target_ann = getattr(result_type, "_type", result_type) if isinstance(result_type, TypeAdapter) else result_type
+        _maybe_clamp_inbound_ttl(
+            method,
+            raw,
+            _methods.CACHEABLE_METHODS,
+            _unwrap_type_members(target_ann),
+            types.CacheableResult,
+        )
         # Literal fallback covers pre-handshake and stateless; matches runner.py.
         version = self._negotiated_version or "2025-11-25"
         try:
@@ -778,7 +857,7 @@ class ClientSession:
         }
         raw = await self._dispatcher.send_raw_request(data["method"], data.get("params"), opts)
         # Un-floored, a negative ttl fails the mode='auto' probe's validation and silently downgrades the handshake.
-        _clamp_inbound_ttl(raw)
+        _clamp_negative_ttl_ms(raw)
         return raw
 
     async def discover(self) -> types.DiscoverResult:
